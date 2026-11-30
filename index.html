@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Field test LoRa</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  :root { --bg:#f6f7f9; --fg:#14181f; --card:#fff; --line:#d5d9e0; --ok:#1a9b46; --warn:#e08a00; --bad:#d23a2f; --accent:#1f5fd6; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#12151a; --fg:#e8eaee; --card:#1c2027; --line:#343a45; --accent:#6c9bff; } }
+  * { box-sizing:border-box; }
+  html,body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.4 system-ui,-apple-system,"Noto Sans Thai",sans-serif; max-width:100%; overflow-x:hidden; }
+  body { padding:0 12px 24px; }
+  .bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:10px 0; position:sticky; top:0; background:var(--bg); z-index:1100; }
+  .chip { padding:6px 10px; border-radius:16px; background:var(--card); border:1px solid var(--line); font-size:14px; }
+  .chip.on { background:var(--ok); color:#fff; border-color:var(--ok); }
+  .chip.off { background:var(--bad); color:#fff; border-color:var(--bad); }
+  button { min-height:48px; padding:0 14px; font:inherit; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--fg); }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .row { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; }
+  .hint { font-size:13px; opacity:.75; margin:4px 0; }
+  table { width:100%; border-collapse:collapse; background:var(--card); font-size:14px; }
+  th,td { padding:8px 4px; border-bottom:1px solid var(--line); text-align:right; }
+  th:first-child,td:first-child { text-align:left; padding-left:8px; }
+  td.pass { color:var(--ok); font-weight:600; } td.fail { color:var(--bad); font-weight:600; }
+  /* iOS: stop text-selection/callout from hijacking the long-press that places the beacon */
+  #map { -webkit-touch-callout:none; -webkit-user-select:none; user-select:none; height:55vh; min-height:300px; border-radius:10px; margin:12px 0; }
+  #rep { display:none; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px; margin:8px 0; }
+  #rep.show { display:block; }
+  input { font:inherit; min-height:44px; padding:0 10px; width:100%; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--fg); margin:4px 0; }
+  .scroll { overflow-x:auto; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <span id="conn" class="chip off">ยังไม่เชื่อมต่อ</span>
+  <span id="stale" class="chip">ข้อมูลล่าสุด: –</span>
+  <span id="ready" class="chip">ยังไม่พร้อม</span>
+  <span id="board" class="chip">บอร์ด: –</span>
+</div>
+
+<div class="scroll"><table>
+  <thead><tr><th>SF</th><th>n</th><th>ไป RSSI/SNR</th><th>กลับ RSSI/SNR</th><th>margin</th><th>ผล</th><th>PDR</th></tr></thead>
+  <tbody id="sfbody"></tbody>
+</table></div>
+<div class="hint" id="extra"></div>
+
+<div id="map"></div>
+<div class="hint">กดค้างบนแผนที่เพื่อวางตำแหน่ง beacon</div>
+
+<div class="row">
+  <button id="modeBtn">โหมดผู้รายงาน: ปิด</button>
+  <button id="csvBtn">ส่งออก CSV</button>
+  <button id="geoBtn">ส่งออก GeoJSON</button>
+</div>
+
+<div id="rep">
+  <div id="credBox">
+    <input id="ruser" placeholder="ชื่อผู้ใช้ผู้รายงาน" autocomplete="username" autocapitalize="none">
+    <input id="rpass" type="password" placeholder="รหัสผ่าน" autocomplete="current-password">
+    <button class="primary" id="credBtn">เข้าสู่โหมดผู้รายงาน</button>
+  </div>
+  <div id="repBox" style="display:none">
+    <div class="hint" id="gpsInfo">GPS: รอสัญญาณ…</div>
+    <div class="hint" id="wakeInfo"></div>
+    <input id="note" placeholder="หมายเหตุ (ถ้ามี)">
+    <button class="primary" id="pinBtn" style="width:100%">ปักหมุด</button>
+  </div>
+</div>
+<div class="hint" id="msg"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script type="module" src="./app.mjs"></script>
+</body>
+</html>
