@@ -147,6 +147,7 @@ function connect() {
     const m = e && e.message ? e.message : String(e);
     if ([4, 5, 134, 135].includes(e && e.code) || /not authori[sz]ed|bad user/i.test(m)) {
       authFailed = true;
+      if (state.reporter) store.set("repOn", ""); // don't auto-resume reporter mode with bad credentials
       c.end(true); // stop retrying with bad credentials
       setConn(false, "รหัสผ่านไม่ถูกต้อง");
       $("msg").textContent = "เข้าสู่ระบบไม่สำเร็จ (ชื่อผู้ใช้/รหัสผ่านผิดหรือไม่มีสิทธิ์) — ตรวจสอบแล้วลองใหม่";
@@ -166,7 +167,11 @@ async function acquireWake() {
     wakeLock = await navigator.wakeLock.request("screen");
     $("wakeInfo").textContent = "กันจอดับ: เปิด";
     wakeLock.addEventListener("release", () => { wakeLock = null; });
-  } catch (e) { $("wakeInfo").textContent = "กันจอดับไม่สำเร็จ: " + (e.name || e); }
+  } catch (e) {
+    $("wakeInfo").textContent = "กันจอดับไม่สำเร็จ: " + (e.name || e) + " — แตะหน้าจอหนึ่งครั้ง";
+    // some browsers need a user gesture (e.g. right after a reload): retry on the next tap
+    document.addEventListener("pointerdown", () => { if (state.reporter && !wakeLock) acquireWake(); }, { once: true });
+  }
 }
 document.addEventListener("visibilitychange", () => { if (state.reporter && document.visibilityState === "visible" && !wakeLock) acquireWake(); });
 
@@ -189,12 +194,14 @@ function stopReporter() {
   if (wakeLock) wakeLock.release().catch(() => {});
   wakeLock = null;
   state.reporter = false; state.reporterUser = null;
+  store.set("repOn", "");
   $("repBox").style.display = "none"; $("credBox").style.display = ""; $("rep").classList.remove("show");
   $("modeBtn").textContent = "โหมดผู้รายงาน: ปิด";
   connect();
 }
 function startReporter(user, pass) {
   state.reporter = true; state.reporterUser = { user, pass };
+  store.set("repOn", "1"); // resume reporter mode after a reload
   $("credBox").style.display = "none"; $("repBox").style.display = "";
   $("modeBtn").textContent = "โหมดผู้รายงาน: เปิด (กดเพื่อปิด)";
   connect(); startGps(); acquireWake();
@@ -253,4 +260,9 @@ if (location.search.includes("demo")) {
   state.summary = { ready: true, batt: null, wifi: null, sf }; state.summaryBoard = "w-demo"; state.lastMsgMs = Date.now(); renderTable();
 }
 
-renderTable(); renderStale(); updatePinBtn(); connect();
+renderTable(); renderStale(); updatePinBtn();
+{
+  const u = store.get("repUser"), p = store.get("repPass");
+  if (store.get("repOn") === "1" && u && p) { $("rep").classList.add("show"); startReporter(u, p); }
+  else connect();
+}
