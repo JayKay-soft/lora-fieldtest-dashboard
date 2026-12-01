@@ -5,7 +5,7 @@ catch (e) {
   throw e;
 }
 import { pairGps, effectiveTime } from "./lib/gps.mjs";
-import { buildPin, mergePins, pinsMessage } from "./lib/pins.mjs";
+import { buildPin, pinsMessage, replacePins, addPin, removePin, renamePin, nextAutoName, pinDisplayName } from "./lib/pins.mjs";
 import { sfRows, staleSeconds, pinColor } from "./lib/view.mjs";
 
 const P = cfg.prefix;
@@ -39,17 +39,70 @@ try { const b = JSON.parse(store.get("beacon") || "null"); if (b) { setBeacon(b,
 // long-press (touch) / right-click (desktop) places the beacon; Leaflet synthesises contextmenu on long-press
 map.on("contextmenu", (e) => setBeacon(e.latlng, true));
 
+const PIN_COLORS = { green: "#1a9b46", orange: "#e08a00", red: "#d23a2f" };
+const pinMarkers = new Map(); // pin id -> Leaflet marker (for list-row tap)
+let lastAutoName = "";
+
 function drawPins() {
   pinLayer.clearLayers();
+  pinMarkers.clear();
   for (const p of state.pins) {
     if (p.lat == null) continue;
     const col = pinColor(p);
+    const name = esc(pinDisplayName(p));
     const rows = Object.entries(p.sf || {}).map(([k, v]) => `SF${esc(k)}: ${v && v.pass ? "ผ่าน" : "ไม่ผ่าน"} (margin ${fmt(v && v.margin)})`).join("<br>");
-    L.circleMarker([p.lat, p.lon], { radius: 10, color: p.lowAcc ? "#555" : col, weight: p.lowAcc ? 4 : 2, dashArray: p.lowAcc ? "3 3" : null, fillColor: col, fillOpacity: 0.85 })
-      .bindPopup(`${new Date(p.t).toLocaleTimeString("th-TH")} · ${esc(p.by)}<br>${p.ready ? "พร้อม" : "ยังไม่พร้อม"}${p.lowAcc ? " · GPS ไม่แม่น" : ""}<br>${esc(p.note)}<br>${rows}`)
+    const note = p.note && p.note !== p.name ? `<br>${esc(p.note)}` : "";
+    const mk = L.circleMarker([p.lat, p.lon], { radius: 10, color: p.lowAcc ? "#555" : col, weight: p.lowAcc ? 4 : 2, dashArray: p.lowAcc ? "3 3" : null, fillColor: col, fillOpacity: 0.85 })
+      .bindPopup(`<b>${name}</b><br>${new Date(p.t).toLocaleTimeString("th-TH")} · ${esc(p.by)}<br>${p.ready ? "พร้อม" : "ยังไม่พร้อม"}${p.lowAcc ? " · GPS ไม่แม่น" : ""}${note}<br>${rows}`)
+      .bindTooltip(name, { permanent: true, direction: "right", offset: [10, 0], className: "pinlabel" })
       .addTo(pinLayer);
+    pinMarkers.set(p.id, mk);
   }
+  renderPinList();
 }
+
+function sfPassText(p) {
+  const v = Object.values(p.sf || {});
+  if (!v.length) return "ไม่มีข้อมูล SF";
+  const k = v.filter((x) => x && x.pass).length;
+  return k === v.length ? "ผ่านทุก SF" : k === 0 ? "ไม่ผ่าน" : `ผ่าน ${k}/${v.length} SF`;
+}
+
+function renderPinList() {
+  const list = [...state.pins].reverse(); // newest first
+  $("pinCount").textContent = `หมุดที่ปักแล้ว (${list.length})`;
+  const ul = $("pinList");
+  if (!list.length) { ul.innerHTML = '<li class="empty">ยังไม่มีหมุด</li>'; }
+  else {
+    ul.innerHTML = list.map((p) => {
+      const time = new Date(p.t).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" });
+      const acc = p.acc == null ? "ไม่มีพิกัด" : `±${Math.round(p.acc)} m${p.lowAcc ? " (ไม่แม่น)" : ""}`;
+      const acts = state.reporter ? `<span class="acts"><button data-act="rename">แก้ชื่อ</button><button data-act="del">ลบ</button></span>` : "";
+      return `<li data-id="${esc(p.id)}"><span class="dot" style="background:${PIN_COLORS[pinColor(p)] || "#888"}"></span>` +
+        `<span class="info"><b>${esc(pinDisplayName(p))}</b>${time} · ${sfPassText(p)} · ${acc}</span>${acts}</li>`;
+    }).join("");
+  }
+  // prefill the name field with the next auto name unless the user typed their own
+  const next = nextAutoName(state.pins);
+  const f = $("note");
+  if (!f.value || f.value === lastAutoName) f.value = next;
+  lastAutoName = next;
+}
+
+$("pinList").addEventListener("click", (e) => {
+  const li = e.target.closest("li[data-id]");
+  if (!li) return;
+  const id = li.dataset.id;
+  const act = e.target.closest("button") && e.target.closest("button").dataset.act;
+  if (act === "del") return deletePin(id);
+  if (act === "rename") return renamePinUi(id);
+  const mk = pinMarkers.get(id);
+  if (mk) {
+    $("map").scrollIntoView({ behavior: "smooth", block: "start" }); // list sits below the map on phones
+    map.setView(mk.getLatLng(), Math.max(map.getZoom(), 16)); mk.openPopup();
+  }
+  else $("msg").textContent = "หมุดนี้ไม่มีพิกัด GPS";
+});
 
 // ---------- table ----------
 function renderTable() {
@@ -103,7 +156,7 @@ function handle(topic, buf) {
     renderTable();
   } else if (kind === "result") { state.lastMsgMs = now; onResult(msg, now); }
   else if (kind === "gps") { if (!(state.reporter && msg.by === (state.reporterUser && state.reporterUser.user))) onGps(msg, now); }
-  else if (kind === "pins") { state.pins = mergePins(state.pins, msg.pins); state.pinsLoaded = true; drawPins(); updatePinBtn(); }
+  else if (kind === "pins") { state.pins = replacePins(msg.pins); state.pinsLoaded = true; drawPins(); updatePinBtn(); } // broker list is the truth
   // status/<board> retained online/offline: not displayed yet
 }
 
@@ -197,6 +250,7 @@ function stopReporter() {
   store.set("repOn", "");
   $("repBox").style.display = "none"; $("credBox").style.display = ""; $("rep").classList.remove("show");
   $("modeBtn").textContent = "โหมดผู้รายงาน: ปิด";
+  renderPinList(); // hide edit buttons
   connect();
 }
 function startReporter(user, pass) {
@@ -204,6 +258,7 @@ function startReporter(user, pass) {
   store.set("repOn", "1"); // resume reporter mode after a reload
   $("credBox").style.display = "none"; $("repBox").style.display = "";
   $("modeBtn").textContent = "โหมดผู้รายงาน: เปิด (กดเพื่อปิด)";
+  renderPinList(); // show edit buttons
   connect(); startGps(); acquireWake();
 }
 $("modeBtn").onclick = () => {
@@ -218,21 +273,58 @@ $("credBtn").onclick = () => {
   startReporter(u, p);
 };
 
-$("pinBtn").onclick = () => {
+// Writes the whole pin list (retained). Callers pass a list built from state.pins read *after* any prompt.
+function publishPins(list, okMsg, failPrefix) {
+  state.pins = list;
+  state.client.publish(`${P}/pins`, JSON.stringify(pinsMessage(list)), { qos: 1, retain: true }, (err) => {
+    $("msg").textContent = err ? failPrefix + err.message : okMsg;
+  });
+  drawPins();
+}
+function pinsWritable(requireLoaded) {
   const c = state.client;
-  if (!c || !c.connected) { $("msg").textContent = "ยังไม่เชื่อมต่อ ปักหมุดไม่ได้"; return; }
-  if (state.pinsDenied) return;
+  if (!c || !c.connected) { $("msg").textContent = "ยังไม่เชื่อมต่อ แก้หมุดไม่ได้"; return false; }
+  if (state.pinsDenied) { $("msg").textContent = "ไม่มีสิทธิ์แก้หมุด"; return false; }
+  if (requireLoaded && !state.pinsLoaded) { $("msg").textContent = "ยังโหลดหมุดล่าสุดไม่เสร็จ ลองใหม่อีกครั้ง"; return false; }
+  return true;
+}
+
+$("pinBtn").onclick = () => {
+  if (!pinsWritable(false)) return;
   if (!state.pinsLoaded && !confirm("ยังไม่พบหมุดเดิมบน broker — ถ้าปักตอนนี้จะเขียนทับหมุดเดิม (ถ้ามี) ยืนยันว่าไม่มีหมุดเดิม?")) return;
   const stale = !state.summary || (staleSeconds(state.lastMsgMs, Date.now()) ?? Infinity) > 15;
   if (stale && !confirm("ข้อมูลล่าสุดเก่าเกิน 15 วินาที (หรือยังไม่มีข้อมูล) — ยืนยันปักหมุดด้วยข้อมูลนี้?")) return;
+  if (!pinsWritable(false)) return; // connection may have dropped while a dialog was open
   const fix = state.myFix && Date.now() - state.myFix.t < 10000 ? state.myFix : null;
-  const pin = buildPin({ summary: state.summary, fix, note: $("note").value, by: state.reporterUser.user, nowMs: Date.now(), stale });
-  state.pins = mergePins(state.pins, [pin]); // state.pins already holds the latest retained set
-  c.publish(`${P}/pins`, JSON.stringify(pinsMessage(state.pins)), { qos: 1, retain: true }, (err) => {
-    $("msg").textContent = err ? "ปักหมุดไม่สำเร็จ: " + err.message : `ปักหมุดแล้ว (${state.pins.length} จุด)${fix ? "" : " — ไม่มีพิกัด GPS"}${pin.ready ? "" : " — ยังไม่พร้อม"}`;
-  });
-  $("note").value = ""; drawPins();
+  const name = $("note").value || nextAutoName(state.pins);
+  const pin = buildPin({ summary: state.summary, fix, note: "", name, by: state.reporterUser.user, nowMs: Date.now(), stale });
+  const list = addPin(state.pins, pin); // state.pins is the latest list from the broker
+  $("note").value = "";
+  publishPins(list, `ปักหมุด "${pin.name}" แล้ว (${list.length} จุด)${fix ? "" : " — ไม่มีพิกัด GPS"}${pin.ready ? "" : " — ยังไม่พร้อม"}`, "ปักหมุดไม่สำเร็จ: ");
 };
+
+function deletePin(id) {
+  if (!state.reporter || !pinsWritable(true)) return;
+  const p = state.pins.find((x) => x.id === id);
+  if (!p) return;
+  const name = pinDisplayName(p);
+  if (!confirm(`ลบหมุด "${name}"? ลบแล้วกู้คืนไม่ได้`)) return;
+  if (!pinsWritable(true)) return;
+  if (!state.pins.some((x) => x.id === id)) { $("msg").textContent = "หมุดนี้ถูกลบไปแล้ว"; return; }
+  publishPins(removePin(state.pins, id), `ลบหมุด "${name}" แล้ว`, "ลบหมุดไม่สำเร็จ: ");
+}
+
+function renamePinUi(id) {
+  if (!state.reporter || !pinsWritable(true)) return;
+  const p = state.pins.find((x) => x.id === id);
+  if (!p) return;
+  const v = prompt("ชื่อหมุดใหม่ (ไม่เกิน 40 ตัวอักษร)", pinDisplayName(p) === "ไม่มีชื่อ" ? "" : pinDisplayName(p));
+  if (v == null) return; // cancelled
+  if (!pinsWritable(true)) return;
+  const list = renamePin(state.pins, id, v); // read state.pins after the prompt
+  if (!list) { $("msg").textContent = "ชื่อว่างหรือไม่พบหมุด"; return; }
+  publishPins(list, `เปลี่ยนชื่อหมุดเป็น "${list.find((x) => x.id === id).name}" แล้ว`, "เปลี่ยนชื่อไม่สำเร็จ: ");
+}
 
 // ---------- export ----------
 function download(name, mime, text) {
@@ -243,14 +335,14 @@ function download(name, mime, text) {
 const SFS = [7, 8, 9, 10, 11, 12];
 $("csvBtn").onclick = () => {
   const q = (v) => { let t = String(v ?? ""); if (typeof v === "string" && /^[=+\-@]/.test(t)) t = "'" + t; return `"${t.replace(/"/g, '""')}"`; };
-  const head = ["id", "time", "lat", "lon", "acc", "lowAcc", "ready", "by", "note", "color", ...SFS.flatMap((s) => [`sf${s}_pass`, `sf${s}_margin`])];
-  const lines = state.pins.map((p) => [p.id, new Date(p.t).toISOString(), p.lat, p.lon, p.acc, p.lowAcc, p.ready, p.by, p.note, pinColor(p),
+  const head = ["id", "name", "time", "lat", "lon", "acc", "lowAcc", "ready", "by", "note", "color", ...SFS.flatMap((s) => [`sf${s}_pass`, `sf${s}_margin`])];
+  const lines = state.pins.map((p) => [p.id, pinDisplayName(p), new Date(p.t).toISOString(), p.lat, p.lon, p.acc, p.lowAcc, p.ready, p.by, p.note, pinColor(p),
     ...SFS.flatMap((s) => { const v = (p.sf || {})[s] || {}; return [v.pass, v.margin]; })].map(q).join(","));
   download("pins.csv", "text/csv", "﻿" + [head.map(q).join(","), ...lines].join("\n"));
 };
 $("geoBtn").onclick = () => {
   const gj = { type: "FeatureCollection", features: state.pins.filter((p) => p.lat != null).map((p) => ({
-    type: "Feature", geometry: { type: "Point", coordinates: [p.lon, p.lat] }, properties: { ...p, color: pinColor(p) } })) };
+    type: "Feature", geometry: { type: "Point", coordinates: [p.lon, p.lat] }, properties: { ...p, name: pinDisplayName(p), color: pinColor(p) } })) };
   download("pins.geojson", "application/geo+json", JSON.stringify(gj, null, 2));
 };
 
@@ -258,9 +350,15 @@ $("geoBtn").onclick = () => {
 if (location.search.includes("demo")) {
   const sf = {}; for (const s of SFS) sf[s] = { n60: 4, up_rssi: -100 - s * 2, up_snr: 5 - s, dn_rssi: null, dn_snr: null, margin: s < 11 ? 12.5 : 6, pass: s < 11, pdr: 95 };
   state.summary = { ready: true, batt: null, wifi: null, sf }; state.summaryBoard = "w-demo"; state.lastMsgMs = Date.now(); renderTable();
+  const now = Date.now(); // local-only demo pins, never published
+  state.pins = replacePins([
+    { id: "d-1", t: now - 600000, lat: 13.7563, lon: 100.5018, acc: 6, lowAcc: false, ready: true, name: "จุด 1", note: "", by: "demo", sf },
+    { id: "d-2", t: now - 300000, lat: 13.7570, lon: 100.5030, acc: 41, lowAcc: true, ready: true, name: '<b>หน้า</b> "ประตู"', note: "", by: "demo", sf },
+    { id: "d-3", t: now - 60000, lat: 13.7580, lon: 100.5045, acc: 8, lowAcc: false, ready: false, note: "หลังโกดัง", by: "demo", sf: null },
+  ]);
 }
 
-renderTable(); renderStale(); updatePinBtn();
+renderTable(); renderStale(); updatePinBtn(); drawPins();
 {
   const u = store.get("repUser"), p = store.get("repPass");
   if (store.get("repOn") === "1" && u && p) { $("rep").classList.add("show"); startReporter(u, p); }
