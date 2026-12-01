@@ -4,8 +4,9 @@ catch (e) {
   document.body.insertAdjacentHTML("afterbegin", '<p style="padding:16px;color:#d23a2f;font-weight:600">โหลด config.js ไม่สำเร็จ — สร้างจาก config.example.js แล้วใส่รหัสผ่านผู้ดู</p>');
   throw e;
 }
-import { pairGps, effectiveTime, usableFix, shouldExtendTrack, bestFix, MAX_ACC_M } from "./lib/gps.mjs";
-import { buildPin, pinsMessage, replacePins, addPin, removePin, renamePin, nextAutoName, pinDisplayName } from "./lib/pins.mjs";
+import { pairGps, effectiveTime, usableFix, shouldExtendTrack, bestFix, MAX_ACC_M, updateStillAvg, avgFix } from "./lib/gps.mjs";
+import { buildPin, pinsMessage, replacePins, addPin, removePin, renamePin, movePin, positionAcc, nextAutoName, pinDisplayName } from "./lib/pins.mjs";
+import { addResult, cellSummary } from "./lib/hex.mjs";
 import { sfRows, staleSeconds, pinColor } from "./lib/view.mjs";
 
 const P = cfg.prefix;
@@ -22,12 +23,15 @@ const state = { summary: null, summaryBoard: null, lastMsgMs: null, pins: [], fi
 // ---------- map ----------
 const map = L.map("map", { tapHold: true, preferCanvas: true }).setView([14.0, 100.7], 6);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap" }).addTo(map);
+// one shared canvas (a second canvas pane would swallow taps on result dots); pins are kept drawn last instead
 const pinLayer = L.layerGroup().addTo(map);
 const trackLayer = L.layerGroup().addTo(map);
-const trackMarkers = [];
-const TRACK_MAX = 2000;
+const cells = new Map();       // hex cell id -> aggregated results
+const cellMarkers = new Map(); // hex cell id -> Leaflet marker (one dot per 10 m cell)
 let me = null, beacon = null, firstFix = true, lastTrackPt = null;
-const myFixes = []; // this phone's own GPS fixes (for choosing the pin position)
+const myFixes = []; // this phone's own GPS fixes (fallback for the pin position)
+let stillAvg = null; // weighted average since the reporter stopped moving
+let moveId = null;   // pin waiting for a map tap in move mode
 const trackLine = L.polyline([], { color: "#1f5fd6", weight: 3 }).addTo(map);
 
 function setBeacon(ll, save) {
@@ -53,8 +57,11 @@ function drawPins() {
     const name = esc(pinDisplayName(p));
     const rows = Object.entries(p.sf || {}).map(([k, v]) => `SF${esc(k)}: ${v && v.pass ? "ผ่าน" : "ไม่ผ่าน"} (margin ${fmt(v && v.margin)})`).join("<br>");
     const note = p.note && p.note !== p.name ? `<br>${esc(p.note)}` : "";
-    const mk = L.circleMarker([p.lat, p.lon], { radius: 10, color: p.lowAcc ? "#555" : col, weight: p.lowAcc ? 4 : 2, dashArray: p.lowAcc ? "3 3" : null, fillColor: col, fillOpacity: 0.85 })
-      .bindPopup(`<b>${name}</b><br>${new Date(p.t).toLocaleTimeString("th-TH")} · ${esc(p.by)}<br>${p.ready ? "พร้อม" : "ยังไม่พร้อม"}${p.lowAcc ? " · GPS ไม่แม่น" : ""}${note}<br>${rows}`)
+    const low = p.lowAcc && !p.manual; // a manual position is trusted: solid outline
+    const where = p.manual ? ` · แก้ด้วยมือ (GPS เดิม ${p.gpsAcc == null ? "ไม่มีพิกัด" : "±" + Math.round(p.gpsAcc) + " m"})` : p.lowAcc ? " · GPS ไม่แม่น" : "";
+    const avg = !p.manual && typeof p.avgN === "number" ? ` · เฉลี่ยจาก ${esc(p.avgN)} ค่า` : "";
+    const mk = L.circleMarker([p.lat, p.lon], { radius: 10, color: low ? "#555" : col, weight: low ? 4 : 2, dashArray: low ? "3 3" : null, fillColor: col, fillOpacity: 0.85 })
+      .bindPopup(`<b>${name}</b><br>${new Date(p.t).toLocaleTimeString("th-TH")} · ${esc(p.by)}<br>${p.ready ? "พร้อม" : "ยังไม่พร้อม"}${where}${avg}${note}<br>${rows}`)
       .bindTooltip(name, { permanent: true, direction: "right", offset: [10, 0], className: "pinlabel" })
       .addTo(pinLayer);
     pinMarkers.set(p.id, mk);
@@ -77,8 +84,8 @@ function renderPinList() {
   else {
     ul.innerHTML = list.map((p) => {
       const time = new Date(p.t).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" });
-      const acc = p.acc == null ? "ไม่มีพิกัด" : `±${Math.round(p.acc)} m${p.lowAcc ? " (ไม่แม่น)" : ""}`;
-      const acts = state.reporter ? `<span class="acts"><button data-act="rename">แก้ชื่อ</button><button data-act="del">ลบ</button></span>` : "";
+      const acc = p.manual ? "แก้ด้วยมือ" : p.acc == null ? "ไม่มีพิกัด" : `±${Math.round(p.acc)} m${p.lowAcc ? " (ไม่แม่น)" : ""}`;
+      const acts = state.reporter ? `<span class="acts"><button data-act="rename">แก้ชื่อ</button><button data-act="move">ย้าย</button><button data-act="del">ลบ</button></span>` : "";
       return `<li data-id="${esc(p.id)}"><span class="dot" style="background:${PIN_COLORS[pinColor(p)] || "#888"}"></span>` +
         `<span class="info"><b>${esc(pinDisplayName(p))}</b>${time} · ${sfPassText(p)} · ${acc}</span>${acts}</li>`;
     }).join("");
@@ -97,6 +104,7 @@ $("pinList").addEventListener("click", (e) => {
   const act = e.target.closest("button") && e.target.closest("button").dataset.act;
   if (act === "del") return deletePin(id);
   if (act === "rename") return renamePinUi(id);
+  if (act === "move") return movePinUi(id);
   const mk = pinMarkers.get(id);
   if (mk) {
     $("map").scrollIntoView({ behavior: "smooth", block: "start" }); // list sits below the map on phones
@@ -142,11 +150,18 @@ function onGps(msg, arrivalMs) {
 }
 function onResult(msg, arrivalMs) {
   const fix = pairGps(state.fixes.filter((f) => usableFix(f)), effectiveTime(msg, arrivalMs)); // skip fixes worse than 30 m
-  if (!fix) return;
-  const col = msg.res === "ok" ? "#1a9b46" : "#d23a2f";
-  const mk = L.circleMarker([fix.lat, fix.lon], { radius: 4, color: col, fillColor: col, fillOpacity: 0.8, weight: 1 }).bindTooltip(`SF${esc(msg.sf)} ${esc(msg.res)}`).addTo(trackLayer);
-  trackMarkers.push(mk);
-  while (trackMarkers.length > TRACK_MAX) trackLayer.removeLayer(trackMarkers.shift());
+  if (!fix || msg.sf == null) return;
+  const cell = addResult(cells, fix.lat, fix.lon, msg.sf, msg.res === "ok"); // one dot per 10 m hex cell, no grid drawn
+  const s = cellSummary(cell);
+  const col = PIN_COLORS[s.color];
+  const html = `<b>${s.k}/${s.n} SF ผ่าน</b><br>` + s.rows.map((r) => `SF${esc(r.sf)} ok ${r.ok}/${r.total}`).join("<br>");
+  let mk = cellMarkers.get(cell.id);
+  if (!mk) {
+    mk = L.circleMarker([cell.lat, cell.lon], { radius: 6, weight: 1 }).bindPopup(html).addTo(trackLayer); cellMarkers.set(cell.id, mk);
+    pinLayer.eachLayer((l) => l.bringToFront()); // a new dot is drawn last: lift the pins back above it
+  }
+  else mk.setPopupContent(html);
+  mk.setStyle({ color: col, fillColor: col, fillOpacity: 0.8 });
 }
 function handle(topic, buf) {
   const now = Date.now();
@@ -237,7 +252,9 @@ function startGps() {
     const c = pos.coords, now = Date.now();
     state.myFix = { t: now, lat: c.latitude, lon: c.longitude, acc: c.accuracy };
     myFixes.push(state.myFix); if (myFixes.length > 60) myFixes.shift();
-    $("gpsInfo").textContent = `GPS: ±${Math.round(c.accuracy)} m${c.accuracy > 30 ? " (ไม่แม่น)" : ""}`;
+    stillAvg = updateStillAvg(stillAvg, state.myFix);
+    const a = avgFix(stillAvg, now);
+    $("gpsInfo").textContent = `GPS: ±${Math.round(c.accuracy)} m${c.accuracy > 30 ? " (ไม่แม่น)" : ""}${a ? ` · เฉลี่ยจาก ${a.n} ค่า ±${Math.round(a.acc)} ม.` : ""}`;
     onGps({ t: now, lat: c.latitude, lon: c.longitude, acc: c.accuracy }, now);
     if (now - lastPub >= 1500 && state.client && state.client.connected) {
       lastPub = now;
@@ -248,6 +265,7 @@ function startGps() {
 function stopReporter() {
   if (watchId != null) navigator.geolocation.clearWatch(watchId);
   watchId = null;
+  stillAvg = null; cancelMove();
   if (wakeLock) wakeLock.release().catch(() => {});
   wakeLock = null;
   state.reporter = false; state.reporterUser = null;
@@ -299,12 +317,13 @@ $("pinBtn").onclick = () => {
   const stale = !state.summary || (staleSeconds(state.lastMsgMs, Date.now()) ?? Infinity) > 15;
   if (stale && !confirm("ข้อมูลล่าสุดเก่าเกิน 15 วินาที (หรือยังไม่มีข้อมูล) — ยืนยันปักหมุดด้วยข้อมูลนี้?")) return;
   if (!pinsWritable(false)) return; // connection may have dropped while a dialog was open
-  const fix = bestFix(myFixes, Date.now()); // most accurate own fix in the last 15 s
+  const avg = avgFix(stillAvg, Date.now()); // standing-still average, else most accurate own fix in the last 15 s
+  const fix = avg || bestFix(myFixes, Date.now());
   if (!fix && !confirm("ยังไม่มีพิกัด GPS — ปักหมุดโดยไม่มีพิกัด?")) return;
   if (fix && fix.acc > MAX_ACC_M && !confirm(`GPS ยังไม่แม่น (±${Math.round(fix.acc)} m) — ปักหมุดเลยไหม? (แนะนำรอให้ต่ำกว่า ${MAX_ACC_M} m)`)) return;
   if (!pinsWritable(false)) return;
   const name =$("note").value || nextAutoName(state.pins);
-  const pin = buildPin({ summary: state.summary, fix, note: "", name, by: state.reporterUser.user, nowMs: Date.now(), stale });
+  const pin = buildPin({ summary: state.summary, fix, note: "", name, by: state.reporterUser.user, nowMs: Date.now(), stale, avgN: avg ? avg.n : undefined });
   const list = addPin(state.pins, pin); // state.pins is the latest list from the broker
   $("note").value = "";
   publishPins(list, `ปักหมุด "${pin.name}" แล้ว (${list.length} จุด)${fix ? "" : " — ไม่มีพิกัด GPS"}${pin.ready ? "" : " — ยังไม่พร้อม"}`, "ปักหมุดไม่สำเร็จ: ");
@@ -333,6 +352,40 @@ function renamePinUi(id) {
   publishPins(list, `เปลี่ยนชื่อหมุดเป็น "${list.find((x) => x.id === id).name}" แล้ว`, "เปลี่ยนชื่อไม่สำเร็จ: ");
 }
 
+// ---------- move a pin: [ย้าย] then tap the map ----------
+// a tap only places a preview; nothing is saved until [ยืนยันตำแหน่ง]
+let moveLL = null, moveMarker = null;
+function clearPreview() { moveLL = null; if (moveMarker) { map.removeLayer(moveMarker); moveMarker = null; } $("moveOk").style.display = "none"; }
+function cancelMove() { moveId = null; clearPreview(); $("moveBar").style.display = "none"; }
+function movePinUi(id) {
+  if (!state.reporter || !pinsWritable(true)) return;
+  const p = state.pins.find((x) => x.id === id);
+  if (!p) return;
+  clearPreview();
+  moveId = id;
+  $("moveText").textContent = `แตะตำแหน่งใหม่ของ "${pinDisplayName(p)}" บนแผนที่`;
+  $("moveBar").style.display = "flex";
+  $("map").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+$("moveCancel").onclick = cancelMove;
+map.on("click", (e) => {
+  if (!moveId) return; // plain taps never change pins
+  moveLL = e.latlng;
+  if (!moveMarker) moveMarker = L.circleMarker(moveLL, { radius: 12, color: "#1f5fd6", weight: 3, dashArray: "4 4", fillOpacity: 0.15, interactive: false }).addTo(map);
+  else moveMarker.setLatLng(moveLL);
+  $("moveText").textContent = "ตำแหน่งนี้ใช่ไหม? แตะใหม่เพื่อเปลี่ยน";
+  $("moveOk").style.display = "";
+});
+$("moveOk").onclick = () => {
+  const id = moveId, ll = moveLL;
+  if (!id || !ll) return;
+  cancelMove();
+  if (!state.reporter || !pinsWritable(true)) return;
+  const list = movePin(state.pins, id, ll.lat, ll.lng); // latest list, read at confirm time
+  if (!list) { $("msg").textContent = "ไม่พบหมุด"; return; }
+  publishPins(list, `ย้ายหมุด "${pinDisplayName(list.find((x) => x.id === id))}" แล้ว`, "ย้ายหมุดไม่สำเร็จ: ");
+};
+
 // ---------- export ----------
 function download(name, mime, text) {
   const a = document.createElement("a");
@@ -342,9 +395,9 @@ function download(name, mime, text) {
 const SFS = [7, 8, 9, 10, 11, 12];
 $("csvBtn").onclick = () => {
   const q = (v) => { let t = String(v ?? ""); if (typeof v === "string" && /^[=+\-@]/.test(t)) t = "'" + t; return `"${t.replace(/"/g, '""')}"`; };
-  const head = ["id", "name", "time", "lat", "lon", "acc", "lowAcc", "ready", "by", "note", "color", ...SFS.flatMap((s) => [`sf${s}_pass`, `sf${s}_margin`])];
-  const lines = state.pins.map((p) => [p.id, pinDisplayName(p), new Date(p.t).toISOString(), p.lat, p.lon, p.acc, p.lowAcc, p.ready, p.by, p.note, pinColor(p),
-    ...SFS.flatMap((s) => { const v = (p.sf || {})[s] || {}; return [v.pass, v.margin]; })].map(q).join(","));
+  const head = ["id", "name", "time", "lat", "lon", "acc", "manual", "gpsLat", "gpsLon", "gpsAcc", "avgN", "lowAcc", "ready", "by", "note", "color", ...SFS.flatMap((s) => [`sf${s}_pass`, `sf${s}_margin`])];
+  const lines = state.pins.map((p) => { const pa = positionAcc(p); return [p.id, pinDisplayName(p), new Date(p.t).toISOString(), p.lat, p.lon, pa.acc, !!p.manual, p.gpsLat, p.gpsLon, p.gpsAcc, p.avgN, pa.lowAcc, p.ready, p.by, p.note, pinColor(p),
+    ...SFS.flatMap((s) => { const v = (p.sf || {})[s] || {}; return [v.pass, v.margin]; })].map(q).join(","); });
   download("pins.csv", "text/csv", "﻿" + [head.map(q).join(","), ...lines].join("\n"));
 };
 $("geoBtn").onclick = () => {
@@ -362,7 +415,14 @@ if (location.search.includes("demo")) {
     { id: "d-1", t: now - 600000, lat: 13.7563, lon: 100.5018, acc: 6, lowAcc: false, ready: true, name: "จุด 1", note: "", by: "demo", sf },
     { id: "d-2", t: now - 300000, lat: 13.7570, lon: 100.5030, acc: 41, lowAcc: true, ready: true, name: '<b>หน้า</b> "ประตู"', note: "", by: "demo", sf },
     { id: "d-3", t: now - 60000, lat: 13.7580, lon: 100.5045, acc: 8, lowAcc: false, ready: false, note: "หลังโกดัง", by: "demo", sf: null },
+    { id: "d-4", t: now - 30000, lat: 13.7566, lon: 100.5024, acc: 12, lowAcc: false, ready: true, name: "ย้ายแล้ว", note: "", by: "demo", sf, manual: true, gpsLat: 13.7567, gpsLon: 100.5026, gpsAcc: 25 },
   ]);
+  // local-only demo results around pin 1 (jittered like a phone standing still), never published
+  for (let i = 0; i < 60; i++) {
+    const t = now - 60000 + i * 1000, lat = 13.7563 + (Math.random() - 0.5) * 0.00025, lon = 100.5018 + (Math.random() - 0.5) * 0.00025;
+    onGps({ t, lat, lon, acc: 8 }, t);
+    onResult({ t, sf: 7 + (i % 6), res: i % 6 === 5 && i % 12 === 5 ? "lost" : "ok" }, t);
+  }
 }
 
 renderTable(); renderStale(); updatePinBtn(); drawPins();

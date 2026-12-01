@@ -33,7 +33,11 @@
   #pinList .acts { display:flex; gap:6px; flex:0 0 auto; }
   #pinList .acts button { min-height:44px; min-width:52px; padding:0 10px; }
   #map { scroll-margin-top:56px; }
-  .pinlabel { background:transparent; border:0; box-shadow:none; font-weight:600; text-shadow:0 0 3px #fff, 0 0 3px #fff; }
+  .pinlabel { background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:2px 6px; box-shadow:none; font-weight:600; }
+  .pinlabel::before { display:none; }
+  #moveBar { display:none; position:fixed; left:0; right:0; bottom:0; z-index:1200; gap:8px; align-items:center; padding:10px 12px calc(10px + env(safe-area-inset-bottom)); background:var(--accent); color:#fff; }
+  #moveBar span { flex:1 1 auto; min-width:0; overflow-wrap:anywhere; font-weight:600; }
+  #moveBar button { flex:0 0 auto; min-height:44px; }
   /* iOS: stop text-selection/callout from hijacking the long-press that places the beacon */
   #map { -webkit-touch-callout:none; -webkit-user-select:none; user-select:none; height:55vh; min-height:300px; border-radius:10px; margin:12px 0; }
   #rep { display:none; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px; margin:8px 0; }
@@ -87,6 +91,8 @@
   </div>
   <ul id="pinList"></ul>
 </section>
+
+<div id="moveBar"><span id="moveText"></span><button id="moveOk" class="primary" style="display:none;background:#fff;color:var(--accent)">ยืนยันตำแหน่ง</button><button id="moveCancel">ยกเลิก</button></div>
 
 <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
