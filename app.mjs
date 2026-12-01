@@ -32,7 +32,16 @@ let me = null, beacon = null, firstFix = true, lastTrackPt = null;
 const myFixes = []; // this phone's own GPS fixes (fallback for the pin position)
 let stillAvg = null; // weighted average since the reporter stopped moving
 let moveId = null;   // pin waiting for a map tap in move mode
-const trackLine = L.polyline([], { color: "#1f5fd6", weight: 3 }).addTo(map);
+// faint walk line, added before any result dot so it always draws underneath them; on/off remembered per phone
+const trackLine = L.polyline([], { color: "#1f5fd6", weight: 2, opacity: 0.4, interactive: false });
+let trackOn = store.get("trackOn") !== "0";
+function applyTrack() {
+  if (trackOn) { if (!map.hasLayer(trackLine)) { trackLine.addTo(map); trackLine.bringToBack(); } }
+  else map.removeLayer(trackLine);
+  $("trackBtn").textContent = "เส้นทางเดิน: " + (trackOn ? "เปิด" : "ปิด");
+}
+$("trackBtn").onclick = () => { trackOn = !trackOn; store.set("trackOn", trackOn ? "1" : "0"); applyTrack(); };
+applyTrack();
 
 function setBeacon(ll, save) {
   if (beacon) beacon.setLatLng(ll);
