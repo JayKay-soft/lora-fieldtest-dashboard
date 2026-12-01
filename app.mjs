@@ -4,7 +4,7 @@ catch (e) {
   document.body.insertAdjacentHTML("afterbegin", '<p style="padding:16px;color:#d23a2f;font-weight:600">โหลด config.js ไม่สำเร็จ — สร้างจาก config.example.js แล้วใส่รหัสผ่านผู้ดู</p>');
   throw e;
 }
-import { pairGps, effectiveTime, usableFix, shouldExtendTrack, bestFix, MAX_ACC_M, updateStillAvg, avgFix } from "./lib/gps.mjs";
+import { pairGps, effectiveTime, usableFix, shouldExtendTrack, bestFix, MAX_ACC_M, updateStillAvg, avgFix, nextShownFix } from "./lib/gps.mjs";
 import { buildPin, pinsMessage, replacePins, addPin, removePin, renamePin, movePin, positionAcc, nextAutoName, pinDisplayName } from "./lib/pins.mjs";
 import { addResult, cellSummary } from "./lib/hex.mjs";
 import { sfRows, staleSeconds, pinColor } from "./lib/view.mjs";
@@ -28,7 +28,7 @@ const pinLayer = L.layerGroup().addTo(map);
 const trackLayer = L.layerGroup().addTo(map);
 const cells = new Map();       // hex cell id -> aggregated results
 const cellMarkers = new Map(); // hex cell id -> Leaflet marker (one dot per 10 m cell)
-let me = null, beacon = null, firstFix = true, lastTrackPt = null;
+let me = null, meCircle = null, meShown = null, beacon = null, firstFix = true, lastTrackPt = null;
 const myFixes = []; // this phone's own GPS fixes (fallback for the pin position)
 let stillAvg = null; // weighted average since the reporter stopped moving
 let moveId = null;   // pin waiting for a map tap in move mode
@@ -153,8 +153,16 @@ function onGps(msg, arrivalMs) {
   if (state.fixes.length > 600) state.fixes.shift();
   // indoor drift: draw the track only from accurate fixes, and only when the move exceeds the fix's accuracy
   if (usableFix(f) && shouldExtendTrack(lastTrackPt, f)) { trackLine.addLatLng([f.lat, f.lon]); lastTrackPt = f; }
-  if (!me) me = L.circleMarker([msg.lat, msg.lon], { radius: 8, color: "#fff", weight: 2, fillColor: "#1f5fd6", fillOpacity: 1 }).addTo(map);
-  me.setLatLng([msg.lat, msg.lon]);
+  // Google-Maps style: dot + accuracy circle; the dot stays put while fixes drift inside the circle
+  const shown = nextShownFix(meShown, f);
+  if (shown && shown !== meShown) {
+    meShown = shown;
+    if (!me) {
+      meCircle = L.circle([shown.lat, shown.lon], { radius: shown.acc, color: "#1f5fd6", weight: 1, opacity: 0.5, fillColor: "#1f5fd6", fillOpacity: 0.12, interactive: false }).addTo(map);
+      me = L.circleMarker([shown.lat, shown.lon], { radius: 8, color: "#fff", weight: 2, fillColor: "#1f5fd6", fillOpacity: 1, interactive: false }).addTo(map);
+    }
+    me.setLatLng([shown.lat, shown.lon]); meCircle.setLatLng([shown.lat, shown.lon]).setRadius(shown.acc);
+  }
   if (firstFix) { map.setView([msg.lat, msg.lon], 17); firstFix = false; }
 }
 function onResult(msg, arrivalMs) {
