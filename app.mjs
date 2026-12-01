@@ -4,7 +4,7 @@ catch (e) {
   document.body.insertAdjacentHTML("afterbegin", '<p style="padding:16px;color:#d23a2f;font-weight:600">โหลด config.js ไม่สำเร็จ — สร้างจาก config.example.js แล้วใส่รหัสผ่านผู้ดู</p>');
   throw e;
 }
-import { pairGps, effectiveTime } from "./lib/gps.mjs";
+import { pairGps, effectiveTime, usableFix, shouldExtendTrack, bestFix, MAX_ACC_M } from "./lib/gps.mjs";
 import { buildPin, pinsMessage, replacePins, addPin, removePin, renamePin, nextAutoName, pinDisplayName } from "./lib/pins.mjs";
 import { sfRows, staleSeconds, pinColor } from "./lib/view.mjs";
 
@@ -26,7 +26,8 @@ const pinLayer = L.layerGroup().addTo(map);
 const trackLayer = L.layerGroup().addTo(map);
 const trackMarkers = [];
 const TRACK_MAX = 2000;
-let me = null, beacon = null, firstFix = true;
+let me = null, beacon = null, firstFix = true, lastTrackPt = null;
+const myFixes = []; // this phone's own GPS fixes (for choosing the pin position)
 const trackLine = L.polyline([], { color: "#1f5fd6", weight: 3 }).addTo(map);
 
 function setBeacon(ll, save) {
@@ -130,15 +131,17 @@ function setConn(ok, text) { $("conn").textContent = text; $("conn").className =
 
 function onGps(msg, arrivalMs) {
   const t = effectiveTime(msg, arrivalMs);
-  state.fixes.push({ t, lat: msg.lat, lon: msg.lon, acc: msg.acc });
+  const f = { t, lat: msg.lat, lon: msg.lon, acc: msg.acc };
+  state.fixes.push(f);
   if (state.fixes.length > 600) state.fixes.shift();
-  trackLine.addLatLng([msg.lat, msg.lon]);
+  // indoor drift: draw the track only from accurate fixes, and only when the move exceeds the fix's accuracy
+  if (usableFix(f) && shouldExtendTrack(lastTrackPt, f)) { trackLine.addLatLng([f.lat, f.lon]); lastTrackPt = f; }
   if (!me) me = L.circleMarker([msg.lat, msg.lon], { radius: 8, color: "#fff", weight: 2, fillColor: "#1f5fd6", fillOpacity: 1 }).addTo(map);
   me.setLatLng([msg.lat, msg.lon]);
   if (firstFix) { map.setView([msg.lat, msg.lon], 17); firstFix = false; }
 }
 function onResult(msg, arrivalMs) {
-  const fix = pairGps(state.fixes, effectiveTime(msg, arrivalMs));
+  const fix = pairGps(state.fixes.filter((f) => usableFix(f)), effectiveTime(msg, arrivalMs)); // skip fixes worse than 30 m
   if (!fix) return;
   const col = msg.res === "ok" ? "#1a9b46" : "#d23a2f";
   const mk = L.circleMarker([fix.lat, fix.lon], { radius: 4, color: col, fillColor: col, fillOpacity: 0.8, weight: 1 }).bindTooltip(`SF${esc(msg.sf)} ${esc(msg.res)}`).addTo(trackLayer);
@@ -233,6 +236,7 @@ function startGps() {
   watchId = navigator.geolocation.watchPosition((pos) => {
     const c = pos.coords, now = Date.now();
     state.myFix = { t: now, lat: c.latitude, lon: c.longitude, acc: c.accuracy };
+    myFixes.push(state.myFix); if (myFixes.length > 60) myFixes.shift();
     $("gpsInfo").textContent = `GPS: ±${Math.round(c.accuracy)} m${c.accuracy > 30 ? " (ไม่แม่น)" : ""}`;
     onGps({ t: now, lat: c.latitude, lon: c.longitude, acc: c.accuracy }, now);
     if (now - lastPub >= 1500 && state.client && state.client.connected) {
@@ -295,8 +299,11 @@ $("pinBtn").onclick = () => {
   const stale = !state.summary || (staleSeconds(state.lastMsgMs, Date.now()) ?? Infinity) > 15;
   if (stale && !confirm("ข้อมูลล่าสุดเก่าเกิน 15 วินาที (หรือยังไม่มีข้อมูล) — ยืนยันปักหมุดด้วยข้อมูลนี้?")) return;
   if (!pinsWritable(false)) return; // connection may have dropped while a dialog was open
-  const fix = state.myFix && Date.now() - state.myFix.t < 10000 ? state.myFix : null;
-  const name = $("note").value || nextAutoName(state.pins);
+  const fix = bestFix(myFixes, Date.now()); // most accurate own fix in the last 15 s
+  if (!fix && !confirm("ยังไม่มีพิกัด GPS — ปักหมุดโดยไม่มีพิกัด?")) return;
+  if (fix && fix.acc > MAX_ACC_M && !confirm(`GPS ยังไม่แม่น (±${Math.round(fix.acc)} m) — ปักหมุดเลยไหม? (แนะนำรอให้ต่ำกว่า ${MAX_ACC_M} m)`)) return;
+  if (!pinsWritable(false)) return;
+  const name =$("note").value || nextAutoName(state.pins);
   const pin = buildPin({ summary: state.summary, fix, note: "", name, by: state.reporterUser.user, nowMs: Date.now(), stale });
   const list = addPin(state.pins, pin); // state.pins is the latest list from the broker
   $("note").value = "";
