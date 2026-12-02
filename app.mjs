@@ -9,7 +9,7 @@ import { createTracker, trackerStep, trackerTick, trackerFix, trackerStand } fro
 import { createStepDetector, stepFeed } from "./lib/motion.mjs";
 import { buildPin, pinsMessage, replacePins, addPin, removePin, renamePin, movePin, positionAcc, nextAutoName, pinDisplayName } from "./lib/pins.mjs";
 import { cellSummary } from "./lib/hex.mjs";
-import { groupResults } from "./lib/results.mjs";
+import { groupResults, visibleGroups } from "./lib/results.mjs";
 import { sfRows, staleSeconds, pinColor } from "./lib/view.mjs";
 
 const P = cfg.prefix;
@@ -46,6 +46,14 @@ function applyTrack() {
 }
 $("trackBtn").onclick = () => { trackOn = !trackOn; store.set("trackOn", trackOn ? "1" : "0"); applyTrack(); };
 applyTrack();
+// walking cells that all pass are hidden by default (clutter); orange/red and standing spots are always shown
+let walkAll = store.get("walkAll") === "1";
+if (!$("walkBtn")) { // a phone may still have the old index.html cached (Pages max-age): add the button here
+  const b = document.createElement("button"); b.id = "walkBtn"; $("trackBtn").after(b);
+}
+function applyWalk() { $("walkBtn").textContent = "ผลระหว่างเดิน: " + (walkAll ? "ทั้งหมด" : "เฉพาะไม่ผ่าน"); }
+$("walkBtn").onclick = () => { walkAll = !walkAll; store.set("walkAll", walkAll ? "1" : "0"); applyWalk(); renderResults(); };
+applyWalk();
 
 function setBeacon(ll, save) {
   if (beacon) beacon.setLatLng(ll);
@@ -199,12 +207,12 @@ function onResult(msg, arrivalMs) {
 }
 function renderResults() {
   const groups = groupResults(state.results, state.stands, state.pins);
+  groupsByPin = new Map();
+  for (const g of groups) if (g.pinId) groupsByPin.set(g.pinId, g);
   const seen = new Set();
   let added = false;
-  groupsByPin = new Map();
-  for (const g of groups) {
+  for (const g of visibleGroups(groups, walkAll)) {
     seen.add(g.key);
-    if (g.pinId) groupsByPin.set(g.pinId, g);
     const s = cellSummary(g);
     const col = PIN_COLORS[s.color];
     const html = `<b>${s.k}/${s.n} SF ผ่าน</b>${g.key.startsWith("s:") ? " · จุดที่ยืน" : ""}<br>` + s.rows.map((r) => `SF${esc(r.sf)} ok ${r.ok}/${r.total}`).join("<br>");
