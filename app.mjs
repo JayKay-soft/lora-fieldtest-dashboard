@@ -4,14 +4,14 @@ catch (e) {
   document.body.insertAdjacentHTML("afterbegin", '<p style="padding:16px;color:#d23a2f;font-weight:600">โหลด config.js ไม่สำเร็จ — สร้างจาก config.example.js แล้วใส่รหัสผ่านผู้ดู</p>');
   throw e;
 }
-import { pairGps, effectiveTime, usableFix, shouldExtendTrack, bestFix, MAX_ACC_M, updateStillAvg, nextShownFix, standOf, distanceM } from "./lib/gps.mjs";
-import { createTracker, trackerStep, trackerTick, trackerFix, trackerStand, trackerWalk } from "./lib/stand.mjs";
-import { createHeading, headingFeed, headingFromOrientation } from "./lib/pdr.mjs";
-import { createStepDetector, stepFeed } from "./lib/motion.mjs";
-import { buildPin, pinsMessage, replacePins, addPin, removePin, renamePin, movePin, positionAcc, nextAutoName, pinDisplayName } from "./lib/pins.mjs";
-import { cellSummary } from "./lib/hex.mjs";
-import { groupResults, visibleGroups } from "./lib/results.mjs";
-import { sfRows, staleSeconds, pinColor } from "./lib/view.mjs";
+import { pairGps, effectiveTime, usableFix, shouldExtendTrack, bestFix, MAX_ACC_M, updateStillAvg, nextShownFix, standOf, distanceM } from "./lib/gps.mjs?v=1202-1203";
+import { createTracker, trackerStep, trackerTick, trackerFix, trackerStand, trackerWalk } from "./lib/stand.mjs?v=1202-1203";
+import { createHeading, headingFeed, headingFromOrientation } from "./lib/pdr.mjs?v=1202-1203";
+import { createStepDetector, stepFeed } from "./lib/motion.mjs?v=1202-1203";
+import { buildPin, pinsMessage, replacePins, addPin, removePin, renamePin, movePin, positionAcc, nextAutoName, pinDisplayName } from "./lib/pins.mjs?v=1202-1203";
+import { cellSummary } from "./lib/hex.mjs?v=1202-1203";
+import { groupResults, visibleGroups } from "./lib/results.mjs?v=1202-1203";
+import { sfRows, staleSeconds, pinColor } from "./lib/view.mjs?v=1202-1203";
 
 const P = cfg.prefix;
 const $ = (id) => document.getElementById(id);
