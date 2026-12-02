@@ -4,14 +4,14 @@ catch (e) {
   document.body.insertAdjacentHTML("afterbegin", '<p style="padding:16px;color:#d23a2f;font-weight:600">โหลด config.js ไม่สำเร็จ — สร้างจาก config.example.js แล้วใส่รหัสผ่านผู้ดู</p>');
   throw e;
 }
-import { pairGps, effectiveTime, usableFix, shouldExtendTrack, bestFix, MAX_ACC_M, updateStillAvg, nextShownFix, standOf, distanceM } from "./lib/gps.mjs?v=1202-1203";
-import { createTracker, trackerStep, trackerTick, trackerFix, trackerStand, trackerWalk } from "./lib/stand.mjs?v=1202-1203";
-import { createHeading, headingFeed, headingFromOrientation } from "./lib/pdr.mjs?v=1202-1203";
-import { createStepDetector, stepFeed } from "./lib/motion.mjs?v=1202-1203";
-import { buildPin, pinsMessage, replacePins, addPin, removePin, renamePin, movePin, positionAcc, nextAutoName, pinDisplayName } from "./lib/pins.mjs?v=1202-1203";
-import { cellSummary } from "./lib/hex.mjs?v=1202-1203";
-import { groupResults, visibleGroups } from "./lib/results.mjs?v=1202-1203";
-import { sfRows, staleSeconds, pinColor } from "./lib/view.mjs?v=1202-1203";
+import { pairGps, effectiveTime, usableFix, shouldExtendTrack, bestFix, MAX_ACC_M, updateStillAvg, nextShownFix, standOf, distanceM } from "./lib/gps.mjs?v=1202-1222";
+import { createTracker, trackerStep, trackerTick, trackerFix, trackerStand, trackerWalk } from "./lib/stand.mjs?v=1202-1222";
+import { createHeading, headingFeed, headingFromOrientation } from "./lib/pdr.mjs?v=1202-1222";
+import { createStepDetector, stepFeed } from "./lib/motion.mjs?v=1202-1222";
+import { buildPin, pinsMessage, replacePins, addPin, removePin, renamePin, movePin, positionAcc, nextAutoName, pinDisplayName } from "./lib/pins.mjs?v=1202-1222";
+import { cellSummary } from "./lib/hex.mjs?v=1202-1222";
+import { groupResults, visibleGroups } from "./lib/results.mjs?v=1202-1222";
+import { sfRows, staleSeconds, pinColor } from "./lib/view.mjs?v=1202-1222";
 
 const P = cfg.prefix;
 const $ = (id) => document.getElementById(id);
@@ -377,14 +377,25 @@ function headingNow() { return Date.now() - compassAt < 2000 ? heading.deg : nul
 // heading triangle on the edge of the you-are-here dot (reporter phone only); hidden without a compass reading
 let headMk = null;
 const HEAD_SVG = '<svg width="40" height="40" viewBox="0 0 40 40" style="display:block;transition:transform .2s linear"><path d="M20 1 L13.5 10.5 L26.5 10.5 Z" fill="#1f5fd6" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>';
+// touch the marker only when something changed, and never while the map is zooming: a setLatLng in the middle of
+// Leaflet's zoom animation makes the triangle jump against the canvas-drawn dot
+let headAt = null, headRot = null, zooming = false;
+map.on("zoomstart", () => { zooming = true; });
+map.on("zoomend", () => { zooming = false; });
 function renderHeading() {
   const h = state.reporter ? headingNow() : null;
-  if (h == null || !meShown) { if (headMk) { map.removeLayer(headMk); headMk = null; } return; }
-  const ll = [meShown.lat, meShown.lon];
-  if (!headMk) headMk = L.marker(ll, { icon: L.divIcon({ className: "headicon", html: HEAD_SVG, iconSize: [40, 40], iconAnchor: [20, 20] }), interactive: false, keyboard: false }).addTo(map);
-  else headMk.setLatLng(ll);
+  if (h == null || !meShown) { if (headMk) { map.removeLayer(headMk); headMk = null; headAt = null; headRot = null; } return; }
+  if (zooming) return;
+  if (!headMk) {
+    headMk = L.marker([meShown.lat, meShown.lon], { icon: L.divIcon({ className: "headicon", html: HEAD_SVG, iconSize: [40, 40], iconAnchor: [20, 20] }), interactive: false, keyboard: false }).addTo(map);
+    headAt = meShown;
+  } else if (headAt !== meShown) { headMk.setLatLng([meShown.lat, meShown.lon]); headAt = meShown; }
+  // continuous angle: 359 -> 1 turns 2 degrees, not 358 back the other way (the CSS transition animates it)
+  const delta = headRot == null ? h : ((((h - headRot) % 360) + 540) % 360) - 180;
+  if (headRot != null && Math.abs(delta) < 1) return;
+  headRot = headRot == null ? h : headRot + delta;
   const svg = headMk.getElement() && headMk.getElement().firstChild;
-  if (svg) svg.style.transform = `rotate(${Math.round(h)}deg)`;
+  if (svg) svg.style.transform = `rotate(${headRot.toFixed(1)}deg)`;
 }
 setInterval(renderHeading, 200);
 
