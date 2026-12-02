@@ -28,7 +28,7 @@ const pinLayer = L.layerGroup().addTo(map);
 const trackLayer = L.layerGroup().addTo(map);
 const cells = new Map();       // hex cell id -> aggregated results
 const cellMarkers = new Map(); // hex cell id -> Leaflet marker (one dot per 10 m cell)
-let me = null, meCircle = null, meShown = null, beacon = null, firstFix = true, lastTrackPt = null;
+let me = null, meCircle = null, meShown = null, meAvg = null, beacon = null, firstFix = true, lastTrackPt = null;
 const myFixes = []; // this phone's own GPS fixes (fallback for the pin position)
 let stillAvg = null; // weighted average since the reporter stopped moving
 let moveId = null;   // pin waiting for a map tap in move mode
@@ -153,8 +153,9 @@ function onGps(msg, arrivalMs) {
   if (state.fixes.length > 600) state.fixes.shift();
   // indoor drift: draw the track only from accurate fixes, and only when the move exceeds the fix's accuracy
   if (usableFix(f) && shouldExtendTrack(lastTrackPt, f)) { trackLine.addLatLng([f.lat, f.lon]); lastTrackPt = f; }
-  // Google-Maps style: dot + accuracy circle; the dot stays put while fixes drift inside the circle
-  const shown = nextShownFix(meShown, f);
+  // Google-Maps style: dot + circle drawn from the standing-still average; moves only after a real walk
+  meAvg = updateStillAvg(meAvg, f);
+  const shown = nextShownFix(meShown, meAvg, f);
   if (shown && shown !== meShown) {
     meShown = shown;
     if (!me) {
