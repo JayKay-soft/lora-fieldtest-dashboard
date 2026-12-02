@@ -4,9 +4,12 @@ catch (e) {
   document.body.insertAdjacentHTML("afterbegin", '<p style="padding:16px;color:#d23a2f;font-weight:600">โหลด config.js ไม่สำเร็จ — สร้างจาก config.example.js แล้วใส่รหัสผ่านผู้ดู</p>');
   throw e;
 }
-import { pairGps, effectiveTime, usableFix, shouldExtendTrack, bestFix, MAX_ACC_M, updateStillAvg, avgFix, nextShownFix } from "./lib/gps.mjs";
+import { pairGps, effectiveTime, usableFix, shouldExtendTrack, bestFix, MAX_ACC_M, updateStillAvg, nextShownFix, standOf, distanceM } from "./lib/gps.mjs";
+import { createTracker, trackerStep, trackerTick, trackerFix, trackerStand } from "./lib/stand.mjs";
+import { createStepDetector, stepFeed } from "./lib/motion.mjs";
 import { buildPin, pinsMessage, replacePins, addPin, removePin, renamePin, movePin, positionAcc, nextAutoName, pinDisplayName } from "./lib/pins.mjs";
-import { addResult, cellSummary } from "./lib/hex.mjs";
+import { cellSummary } from "./lib/hex.mjs";
+import { groupResults } from "./lib/results.mjs";
 import { sfRows, staleSeconds, pinColor } from "./lib/view.mjs";
 
 const P = cfg.prefix;
@@ -18,7 +21,7 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* ignore */ } },
 };
 
-const state = { summary: null, summaryBoard: null, lastMsgMs: null, pins: [], fixes: [], myFix: null, reporter: false, client: null, reporterUser: null, pinsLoaded: false, pinsDenied: false, pinsTimeout: false };
+const state = { results: [], stands: new Map(), summary: null, summaryBoard: null, lastMsgMs: null, pins: [], fixes: [], myFix: null, reporter: false, client: null, reporterUser: null, pinsLoaded: false, pinsDenied: false, pinsTimeout: false };
 
 // ---------- map ----------
 const map = L.map("map", { tapHold: true, preferCanvas: true }).setView([14.0, 100.7], 6);
@@ -26,11 +29,12 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, att
 // one shared canvas (a second canvas pane would swallow taps on result dots); pins are kept drawn last instead
 const pinLayer = L.layerGroup().addTo(map);
 const trackLayer = L.layerGroup().addTo(map);
-const cells = new Map();       // hex cell id -> aggregated results
-const cellMarkers = new Map(); // hex cell id -> Leaflet marker (one dot per 10 m cell)
+// results: one dot per stand (standing-still spot, or the pin made there), else per 10 m hex cell while walking
+const groupMarkers = new Map(); // group key -> Leaflet marker
+let groupsByPin = new Map();    // pin id -> its stand's result group (shown in the pin popup)
 let me = null, meCircle = null, meShown = null, meAvg = null, beacon = null, firstFix = true, lastTrackPt = null;
 const myFixes = []; // this phone's own GPS fixes (fallback for the pin position)
-let stillAvg = null; // weighted average since the reporter stopped moving
+let tr = createTracker(); // reporter: standing-still spot (steps end it at once, GPS rule as fallback)
 let moveId = null;   // pin waiting for a map tap in move mode
 // faint walk line, added before any result dot so it always draws underneath them; on/off remembered per phone
 const trackLine = L.polyline([], { color: "#1f5fd6", weight: 2, opacity: 0.4, interactive: false });
@@ -69,13 +73,22 @@ function drawPins() {
     const low = p.lowAcc && !p.manual; // a manual position is trusted: solid outline
     const where = p.manual ? ` · แก้ด้วยมือ (GPS เดิม ${p.gpsAcc == null ? "ไม่มีพิกัด" : "±" + Math.round(p.gpsAcc) + " m"})` : p.lowAcc ? " · GPS ไม่แม่น" : "";
     const avg = !p.manual && typeof p.avgN === "number" ? ` · เฉลี่ยจาก ${esc(p.avgN)} ค่า` : "";
+    const head = `<b>${name}</b><br>${new Date(p.t).toLocaleTimeString("th-TH")} · ${esc(p.by)}<br>${p.ready ? "พร้อม" : "ยังไม่พร้อม"}${where}${avg}${note}<br>${rows}`;
     const mk = L.circleMarker([p.lat, p.lon], { radius: 10, color: low ? "#555" : col, weight: low ? 4 : 2, dashArray: low ? "3 3" : null, fillColor: col, fillOpacity: 0.85 })
-      .bindPopup(`<b>${name}</b><br>${new Date(p.t).toLocaleTimeString("th-TH")} · ${esc(p.by)}<br>${p.ready ? "พร้อม" : "ยังไม่พร้อม"}${where}${avg}${note}<br>${rows}`)
+      .bindPopup(() => head + standResultsHtml(p.id)) // built on open: includes results that arrived after the pin
       .bindTooltip(name, { permanent: true, direction: "right", offset: [10, 0], className: "pinlabel" })
       .addTo(pinLayer);
     pinMarkers.set(p.id, mk);
   }
   renderPinList();
+  renderResults(); // a moved pin takes its stand's results along
+}
+
+function standResultsHtml(pinId) {
+  const g = groupsByPin.get(pinId);
+  if (!g) return "";
+  const s = cellSummary(g);
+  return `<br><b>ผล LoRa ที่จุดนี้: ${s.k}/${s.n} SF ผ่าน</b><br>` + s.rows.map((r) => `SF${esc(r.sf)} ok ${r.ok}/${r.total}`).join("<br>");
 }
 
 function sfPassText(p) {
@@ -149,13 +162,23 @@ function setConn(ok, text) { $("conn").textContent = text; $("conn").className =
 function onGps(msg, arrivalMs) {
   const t = effectiveTime(msg, arrivalMs);
   const f = { t, lat: msg.lat, lon: msg.lon, acc: msg.acc };
+  // the reporter phone sends its stand (sv=2: sid/slat/slon/sacc/sn, sm = merged ids; no sid while walking)
+  // so every screen agrees; compute here only for old senders without it
+  let st = null;
+  if (msg.sv != null) {
+    if (msg.sid != null && Number.isFinite(msg.slat) && Number.isFinite(msg.slon)) {
+      st = { id: msg.sid, lat: msg.slat, lon: msg.slon, acc: msg.sacc, n: msg.sn };
+      for (const id of Array.isArray(msg.sm) ? msg.sm : []) state.stands.set(id, { mergedInto: msg.sid }); // walked in a circle: same spot
+    }
+  } else { meAvg = updateStillAvg(meAvg, f); st = standOf(meAvg); }
+  f.sid = usableFix(f) && st ? st.id : null; // results paired with this fix belong to this stand
+  if (st) state.stands.set(st.id, st);
   state.fixes.push(f);
   if (state.fixes.length > 600) state.fixes.shift();
   // indoor drift: draw the track only from accurate fixes, and only when the move exceeds the fix's accuracy
   if (usableFix(f) && shouldExtendTrack(lastTrackPt, f)) { trackLine.addLatLng([f.lat, f.lon]); lastTrackPt = f; }
-  // Google-Maps style: dot + circle drawn from the standing-still average; moves only after a real walk
-  meAvg = updateStillAvg(meAvg, f);
-  const shown = nextShownFix(meShown, meAvg, f);
+  // Google-Maps style: dot = the stand centre, circle = its collective accuracy; moves only after a real walk
+  const shown = nextShownFix(meShown, st, f);
   if (shown && shown !== meShown) {
     meShown = shown;
     if (!me) {
@@ -165,21 +188,39 @@ function onGps(msg, arrivalMs) {
     me.setLatLng([shown.lat, shown.lon]); meCircle.setLatLng([shown.lat, shown.lon]).setRadius(shown.acc);
   }
   if (firstFix) { map.setView([msg.lat, msg.lon], 17); firstFix = false; }
+  if (st && state.results.length) renderResults(); // the stand centre may have settled
 }
 function onResult(msg, arrivalMs) {
   const fix = pairGps(state.fixes.filter((f) => usableFix(f)), effectiveTime(msg, arrivalMs)); // skip fixes worse than 30 m
   if (!fix || msg.sf == null) return;
-  const cell = addResult(cells, fix.lat, fix.lon, msg.sf, msg.res === "ok"); // one dot per 10 m hex cell, no grid drawn
-  const s = cellSummary(cell);
-  const col = PIN_COLORS[s.color];
-  const html = `<b>${s.k}/${s.n} SF ผ่าน</b><br>` + s.rows.map((r) => `SF${esc(r.sf)} ok ${r.ok}/${r.total}`).join("<br>");
-  let mk = cellMarkers.get(cell.id);
-  if (!mk) {
-    mk = L.circleMarker([cell.lat, cell.lon], { radius: 6, weight: 1 }).bindPopup(html).addTo(trackLayer); cellMarkers.set(cell.id, mk);
-    pinLayer.eachLayer((l) => l.bringToFront()); // a new dot is drawn last: lift the pins back above it
+  state.results.push({ t: fix.t, sf: msg.sf, ok: msg.res === "ok", sid: fix.sid, lat: fix.lat, lon: fix.lon });
+  if (state.results.length > 5000) state.results.shift();
+  renderResults();
+}
+function renderResults() {
+  const groups = groupResults(state.results, state.stands, state.pins);
+  const seen = new Set();
+  let added = false;
+  groupsByPin = new Map();
+  for (const g of groups) {
+    seen.add(g.key);
+    if (g.pinId) groupsByPin.set(g.pinId, g);
+    const s = cellSummary(g);
+    const col = PIN_COLORS[s.color];
+    const html = `<b>${s.k}/${s.n} SF ผ่าน</b>${g.key.startsWith("s:") ? " · จุดที่ยืน" : ""}<br>` + s.rows.map((r) => `SF${esc(r.sf)} ok ${r.ok}/${r.total}`).join("<br>");
+    let mk = groupMarkers.get(g.key);
+    if (!mk) {
+      mk = L.circleMarker([g.lat, g.lon], { radius: 6, weight: 1 }).bindPopup(html).addTo(trackLayer);
+      groupMarkers.set(g.key, mk); added = true;
+    } else {
+      mk.setPopupContent(html);
+      const ll = mk.getLatLng(); // stay put while the stand centre settles by less than 2 m; a pin position is exact
+      if (g.pinId || distanceM({ lat: ll.lat, lon: ll.lng }, g) >= 2) mk.setLatLng([g.lat, g.lon]);
+    }
+    mk.setStyle({ color: col, fillColor: col, fillOpacity: 0.8 });
   }
-  else mk.setPopupContent(html);
-  mk.setStyle({ color: col, fillColor: col, fillOpacity: 0.8 });
+  for (const [k, mk] of groupMarkers) if (!seen.has(k)) { trackLayer.removeLayer(mk); groupMarkers.delete(k); }
+  if (added) pinLayer.eachLayer((l) => l.bringToFront()); // a new dot is drawn last: lift the pins back above it
 }
 function handle(topic, buf) {
   const now = Date.now();
@@ -270,20 +311,67 @@ function startGps() {
     const c = pos.coords, now = Date.now();
     state.myFix = { t: now, lat: c.latitude, lon: c.longitude, acc: c.accuracy };
     myFixes.push(state.myFix); if (myFixes.length > 60) myFixes.shift();
-    stillAvg = updateStillAvg(stillAvg, state.myFix);
-    const a = avgFix(stillAvg, now);
-    $("gpsInfo").textContent = `GPS: ±${Math.round(c.accuracy)} m${c.accuracy > 30 ? " (ไม่แม่น)" : ""}${a ? ` · เฉลี่ยจาก ${a.n} ค่า ±${Math.round(a.acc)} ม.` : ""}`;
-    onGps({ t: now, lat: c.latitude, lon: c.longitude, acc: c.accuracy }, now);
+    tr = trackerFix(trackerTick(tr, now), state.myFix);
+    renderGpsInfo();
+    const st = trackerStand(tr); // shared with every screen so they all put results at the same spot
+    const sm = { sv: 2, ...(st ? { sid: st.id, slat: st.lat, slon: st.lon, sacc: st.acc, sn: st.n, sm: st.merged } : {}) };
+    onGps({ t: now, lat: c.latitude, lon: c.longitude, acc: c.accuracy, ...sm }, now);
     if (now - lastPub >= 1500 && state.client && state.client.connected) {
       lastPub = now;
-      state.client.publish(`${P}/gps`, JSON.stringify({ t: now, lat: c.latitude, lon: c.longitude, acc: c.accuracy, by: state.reporterUser.user }), { qos: 0 });
+      state.client.publish(`${P}/gps`, JSON.stringify({ t: now, lat: c.latitude, lon: c.longitude, acc: c.accuracy, ...sm, by: state.reporterUser.user }), { qos: 0 });
     }
   }, (err) => { $("gpsInfo").textContent = "GPS ผิดพลาด: " + err.message; }, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
 }
+function renderGpsInfo() {
+  const f = state.myFix, a = standFix(Date.now());
+  const gps = f ? `GPS: ±${Math.round(f.acc)} m${f.acc > 30 ? " (ไม่แม่น)" : ""}` : "GPS: –";
+  const where = tr.moving ? " · กำลังเดิน" : a ? ` · ยืนนิ่ง ${a.n} ค่า รวม ±${a.acc.toFixed(1)} ม. (ประมาณ)` : "";
+  const sensor = motionOk ? ` · ก้าว ${stepCount}` : ` · ${motionMsg}`;
+  $("gpsInfo").textContent = gps + where + sensor;
+}
+/** The current stand when fresh (last fix within 15 s), else null. */
+function standFix(nowMs) {
+  const st = trackerStand(tr);
+  return st && tr.avg && nowMs - tr.avg.t <= 15000 ? st : null;
+}
+
+// ---------- steps from the accelerometer (reporter phone only) ----------
+let stepDet = createStepDetector(), motionOn = false, motionOk = false, stepCount = 0, motionMsg = "เซนเซอร์ก้าว: รอ…";
+function onMotion(e) {
+  const a = e.accelerationIncludingGravity;
+  if (!a || a.x == null) return;
+  motionOk = true;
+  const now = Date.now();
+  const r = stepFeed(stepDet, now, a.x, a.y, a.z);
+  stepDet = r.d;
+  if (r.step) { stepCount++; tr = trackerStep(tr, now); }
+}
+function startMotion() {
+  if (motionOn || !state.reporter) return;
+  const D = window.DeviceMotionEvent;
+  if (!D) { motionMsg = "ไม่มีเซนเซอร์ก้าว (ใช้ GPS)"; return; }
+  const go = () => { if (!motionOn) { window.addEventListener("devicemotion", onMotion); motionOn = true; motionMsg = "ไม่มีเซนเซอร์ก้าว (ใช้ GPS)"; } };
+  if (typeof D.requestPermission === "function") { // iOS: must be asked from a tap
+    D.requestPermission()
+      .then((s) => { if (s === "granted") go(); else motionMsg = "ไม่ได้อนุญาตเซนเซอร์ก้าว (ใช้ GPS)"; })
+      .catch(() => { motionMsg = "แตะหน้าจอเพื่อเปิดเซนเซอร์ก้าว"; document.addEventListener("click", startMotion, { once: true }); });
+  } else go();
+}
+function stopMotion() {
+  window.removeEventListener("devicemotion", onMotion);
+  motionOn = false; motionOk = false; stepDet = createStepDetector(); motionMsg = "เซนเซอร์ก้าว: รอ…";
+}
+setInterval(() => { // end a walk 2 s after the last step even between GPS fixes
+  if (!state.reporter) return;
+  const was = tr.moving;
+  tr = trackerTick(tr, Date.now());
+  if (was !== tr.moving || tr.moving) renderGpsInfo();
+}, 500);
+
 function stopReporter() {
   if (watchId != null) navigator.geolocation.clearWatch(watchId);
   watchId = null;
-  stillAvg = null; cancelMove();
+  tr = createTracker(); stopMotion(); cancelMove();
   if (wakeLock) wakeLock.release().catch(() => {});
   wakeLock = null;
   state.reporter = false; state.reporterUser = null;
@@ -299,7 +387,7 @@ function startReporter(user, pass) {
   $("credBox").style.display = "none"; $("repBox").style.display = "";
   $("modeBtn").textContent = "โหมดผู้รายงาน: เปิด (กดเพื่อปิด)";
   renderPinList(); // show edit buttons
-  connect(); startGps(); acquireWake();
+  connect(); startGps(); acquireWake(); startMotion(); // startMotion inside the tap: iOS asks permission once
 }
 $("modeBtn").onclick = () => {
   if (state.reporter) return stopReporter();
@@ -335,13 +423,13 @@ $("pinBtn").onclick = () => {
   const stale = !state.summary || (staleSeconds(state.lastMsgMs, Date.now()) ?? Infinity) > 15;
   if (stale && !confirm("ข้อมูลล่าสุดเก่าเกิน 15 วินาที (หรือยังไม่มีข้อมูล) — ยืนยันปักหมุดด้วยข้อมูลนี้?")) return;
   if (!pinsWritable(false)) return; // connection may have dropped while a dialog was open
-  const avg = avgFix(stillAvg, Date.now()); // standing-still average, else most accurate own fix in the last 15 s
+  const avg = standFix(Date.now()); // stand (average + collective acc), else most accurate own fix in the last 15 s
   const fix = avg || bestFix(myFixes, Date.now());
   if (!fix && !confirm("ยังไม่มีพิกัด GPS — ปักหมุดโดยไม่มีพิกัด?")) return;
   if (fix && fix.acc > MAX_ACC_M && !confirm(`GPS ยังไม่แม่น (±${Math.round(fix.acc)} m) — ปักหมุดเลยไหม? (แนะนำรอให้ต่ำกว่า ${MAX_ACC_M} m)`)) return;
   if (!pinsWritable(false)) return;
   const name =$("note").value || nextAutoName(state.pins);
-  const pin = buildPin({ summary: state.summary, fix, note: "", name, by: state.reporterUser.user, nowMs: Date.now(), stale, avgN: avg ? avg.n : undefined });
+  const pin = buildPin({ summary: state.summary, fix, note: "", name, by: state.reporterUser.user, nowMs: Date.now(), stale, avgN: avg ? avg.n : undefined, standId: avg ? avg.id : undefined });
   const list = addPin(state.pins, pin); // state.pins is the latest list from the broker
   $("note").value = "";
   publishPins(list, `ปักหมุด "${pin.name}" แล้ว (${list.length} จุด)${fix ? "" : " — ไม่มีพิกัด GPS"}${pin.ready ? "" : " — ยังไม่พร้อม"}`, "ปักหมุดไม่สำเร็จ: ");
@@ -430,7 +518,8 @@ if (location.search.includes("demo")) {
   state.summary = { ready: true, batt: null, wifi: null, sf }; state.summaryBoard = "w-demo"; state.lastMsgMs = Date.now(); renderTable();
   const now = Date.now(); // local-only demo pins, never published
   state.pins = replacePins([
-    { id: "d-1", t: now - 600000, lat: 13.7563, lon: 100.5018, acc: 6, lowAcc: false, ready: true, name: "จุด 1", note: "", by: "demo", sf },
+    // pin made from the demo stand below, then moved by hand: the stand's results follow it
+    { id: "d-1", t: now - 600000, lat: 13.7561, lon: 100.5016, acc: 4, lowAcc: false, ready: true, name: "จุด 1", note: "", by: "demo", sf, standId: now - 60000, manual: true, gpsLat: 13.7563, gpsLon: 100.5018, gpsAcc: 4 },
     { id: "d-2", t: now - 300000, lat: 13.7570, lon: 100.5030, acc: 41, lowAcc: true, ready: true, name: '<b>หน้า</b> "ประตู"', note: "", by: "demo", sf },
     { id: "d-3", t: now - 60000, lat: 13.7580, lon: 100.5045, acc: 8, lowAcc: false, ready: false, note: "หลังโกดัง", by: "demo", sf: null },
     { id: "d-4", t: now - 30000, lat: 13.7566, lon: 100.5024, acc: 12, lowAcc: false, ready: true, name: "ย้ายแล้ว", note: "", by: "demo", sf, manual: true, gpsLat: 13.7567, gpsLon: 100.5026, gpsAcc: 25 },
@@ -438,7 +527,7 @@ if (location.search.includes("demo")) {
   // local-only demo results around pin 1 (jittered like a phone standing still), never published
   for (let i = 0; i < 60; i++) {
     const t = now - 60000 + i * 1000, lat = 13.7563 + (Math.random() - 0.5) * 0.00025, lon = 100.5018 + (Math.random() - 0.5) * 0.00025;
-    onGps({ t, lat, lon, acc: 8 }, t);
+    onGps({ t, lat, lon, acc: 12 }, t);
     onResult({ t, sf: 7 + (i % 6), res: i % 6 === 5 && i % 12 === 5 ? "lost" : "ok" }, t);
   }
 }
