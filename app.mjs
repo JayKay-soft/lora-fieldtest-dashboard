@@ -374,6 +374,20 @@ function onOrient(e) {
 }
 /** Smoothed compass heading, or null when no reading in the last 2 s. */
 function headingNow() { return Date.now() - compassAt < 2000 ? heading.deg : null; }
+// heading triangle on the edge of the you-are-here dot (reporter phone only); hidden without a compass reading
+let headMk = null;
+const HEAD_SVG = '<svg width="40" height="40" viewBox="0 0 40 40" style="display:block;transition:transform .2s linear"><path d="M20 1 L13.5 10.5 L26.5 10.5 Z" fill="#1f5fd6" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>';
+function renderHeading() {
+  const h = state.reporter ? headingNow() : null;
+  if (h == null || !meShown) { if (headMk) { map.removeLayer(headMk); headMk = null; } return; }
+  const ll = [meShown.lat, meShown.lon];
+  if (!headMk) headMk = L.marker(ll, { icon: L.divIcon({ className: "headicon", html: HEAD_SVG, iconSize: [40, 40], iconAnchor: [20, 20] }), interactive: false, keyboard: false }).addTo(map);
+  else headMk.setLatLng(ll);
+  const svg = headMk.getElement() && headMk.getElement().firstChild;
+  if (svg) svg.style.transform = `rotate(${Math.round(h)}deg)`;
+}
+setInterval(renderHeading, 200);
+
 function goCompass() {
   if (compassOn) return;
   compassOn = true; compassMsg = "ไม่มีเข็มทิศ (เดินใช้ GPS)";
