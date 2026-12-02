@@ -5,7 +5,8 @@ catch (e) {
   throw e;
 }
 import { pairGps, effectiveTime, usableFix, shouldExtendTrack, bestFix, MAX_ACC_M, updateStillAvg, nextShownFix, standOf, distanceM } from "./lib/gps.mjs";
-import { createTracker, trackerStep, trackerTick, trackerFix, trackerStand } from "./lib/stand.mjs";
+import { createTracker, trackerStep, trackerTick, trackerFix, trackerStand, trackerWalk } from "./lib/stand.mjs";
+import { createHeading, headingFeed, headingFromOrientation } from "./lib/pdr.mjs";
 import { createStepDetector, stepFeed } from "./lib/motion.mjs";
 import { buildPin, pinsMessage, replacePins, addPin, removePin, renamePin, movePin, positionAcc, nextAutoName, pinDisplayName } from "./lib/pins.mjs";
 import { cellSummary } from "./lib/hex.mjs";
@@ -169,7 +170,9 @@ function setConn(ok, text) { $("conn").textContent = text; $("conn").className =
 
 function onGps(msg, arrivalMs) {
   const t = effectiveTime(msg, arrivalMs);
-  const f = { t, lat: msg.lat, lon: msg.lon, acc: msg.acc };
+  // walking with step + compass dead reckoning: the reporter sends plat/plon/pacc, used instead of raw GPS
+  const pdr = Number.isFinite(msg.plat) && Number.isFinite(msg.plon) && Number.isFinite(msg.pacc);
+  const f = pdr ? { t, lat: msg.plat, lon: msg.plon, acc: msg.pacc } : { t, lat: msg.lat, lon: msg.lon, acc: msg.acc };
   // the reporter phone sends its stand (sv=2: sid/slat/slon/sacc/sn, sm = merged ids; no sid while walking)
   // so every screen agrees; compute here only for old senders without it
   let st = null;
@@ -322,7 +325,8 @@ function startGps() {
     tr = trackerFix(trackerTick(tr, now), state.myFix);
     renderGpsInfo();
     const st = trackerStand(tr); // shared with every screen so they all put results at the same spot
-    const sm = { sv: 2, ...(st ? { sid: st.id, slat: st.lat, slon: st.lon, sacc: st.acc, sn: st.n, sm: st.merged } : {}) };
+    const w = trackerWalk(tr); // walking: dead-reckoned position, shared so every screen draws the same path
+    const sm = { sv: 2, ...(st ? { sid: st.id, slat: st.lat, slon: st.lon, sacc: st.acc, sn: st.n, sm: st.merged } : {}), ...(w ? { plat: w.lat, plon: w.lon, pacc: w.acc } : {}) };
     onGps({ t: now, lat: c.latitude, lon: c.longitude, acc: c.accuracy, ...sm }, now);
     if (now - lastPub >= 1500 && state.client && state.client.connected) {
       lastPub = now;
@@ -333,9 +337,12 @@ function startGps() {
 function renderGpsInfo() {
   const f = state.myFix, a = standFix(Date.now());
   const gps = f ? `GPS: ±${Math.round(f.acc)} m${f.acc > 30 ? " (ไม่แม่น)" : ""}` : "GPS: –";
-  const where = tr.moving ? " · กำลังเดิน" : a ? ` · ยืนนิ่ง ${a.n} ค่า รวม ±${a.acc.toFixed(1)} ม. (ประมาณ)` : "";
+  const w = trackerWalk(tr);
+  const where = tr.moving ? (w ? ` · กำลังเดิน ±${w.acc.toFixed(1)} ม. (ก้าว+เข็มทิศ)` : " · กำลังเดิน (ใช้ GPS)") : a ? ` · ยืนนิ่ง ${a.n} ค่า รวม ±${a.acc.toFixed(1)} ม. (ประมาณ)` : "";
   const sensor = motionOk ? ` · ก้าว ${stepCount}` : ` · ${motionMsg}`;
-  $("gpsInfo").textContent = gps + where + sensor;
+  const h = headingNow();
+  const compass = h != null ? ` · ทิศ ${Math.round(h)}°` : ` · ${compassMsg}`;
+  $("gpsInfo").textContent = gps + where + sensor + compass;
 }
 /** The current stand when fresh (last fix within 15 s), else null. */
 function standFix(nowMs) {
@@ -352,22 +359,47 @@ function onMotion(e) {
   const now = Date.now();
   const r = stepFeed(stepDet, now, a.x, a.y, a.z);
   stepDet = r.d;
-  if (r.step) { stepCount++; tr = trackerStep(tr, now); }
+  if (r.step) { stepCount++; tr = trackerStep(tr, now, headingNow()); }
 }
+
+// ---------- compass (reporter phone only) ----------
+// iOS: webkitCompassHeading; Android: 'deviceorientationabsolute' alpha/beta/gamma. Assumes the phone points the way you walk.
+let heading = createHeading(), compassAt = 0, compassOn = false, compassMsg = "เข็มทิศ: รอ…";
+function onOrient(e) {
+  let h = null;
+  if (Number.isFinite(e.webkitCompassHeading)) h = e.webkitCompassHeading;
+  else if (e.absolute || e.type === "deviceorientationabsolute") h = headingFromOrientation(e.alpha, e.beta, e.gamma, (screen.orientation && screen.orientation.angle) || 0);
+  if (h == null) return;
+  heading = headingFeed(heading, h); compassAt = Date.now();
+}
+/** Smoothed compass heading, or null when no reading in the last 2 s. */
+function headingNow() { return Date.now() - compassAt < 2000 ? heading.deg : null; }
+function goCompass() {
+  if (compassOn) return;
+  compassOn = true; compassMsg = "ไม่มีเข็มทิศ (เดินใช้ GPS)";
+  window.addEventListener("ondeviceorientationabsolute" in window ? "deviceorientationabsolute" : "deviceorientation", onOrient);
+}
+
 function startMotion() {
   if (motionOn || !state.reporter) return;
-  const D = window.DeviceMotionEvent;
-  if (!D) { motionMsg = "ไม่มีเซนเซอร์ก้าว (ใช้ GPS)"; return; }
+  const D = window.DeviceMotionEvent, O = window.DeviceOrientationEvent;
   const go = () => { if (!motionOn) { window.addEventListener("devicemotion", onMotion); motionOn = true; motionMsg = "ไม่มีเซนเซอร์ก้าว (ใช้ GPS)"; } };
-  if (typeof D.requestPermission === "function") { // iOS: must be asked from a tap
-    D.requestPermission()
-      .then((s) => { if (s === "granted") go(); else motionMsg = "ไม่ได้อนุญาตเซนเซอร์ก้าว (ใช้ GPS)"; })
+  if (D && typeof D.requestPermission === "function") { // iOS: both must be asked from the same tap
+    const pm = D.requestPermission();
+    const po = O && typeof O.requestPermission === "function" ? O.requestPermission() : Promise.resolve("granted");
+    pm.then((s) => { if (s === "granted") go(); else motionMsg = "ไม่ได้อนุญาตเซนเซอร์ก้าว (ใช้ GPS)"; })
       .catch(() => { motionMsg = "แตะหน้าจอเพื่อเปิดเซนเซอร์ก้าว"; document.addEventListener("click", startMotion, { once: true }); });
-  } else go();
+    po.then((s) => { if (s === "granted") goCompass(); else compassMsg = "ไม่ได้อนุญาตเข็มทิศ (เดินใช้ GPS)"; }).catch(() => {});
+  } else {
+    if (D) go(); else motionMsg = "ไม่มีเซนเซอร์ก้าว (ใช้ GPS)";
+    if (O) goCompass(); else compassMsg = "ไม่มีเข็มทิศ (เดินใช้ GPS)";
+  }
 }
 function stopMotion() {
   window.removeEventListener("devicemotion", onMotion);
+  window.removeEventListener("deviceorientationabsolute", onOrient); window.removeEventListener("deviceorientation", onOrient);
   motionOn = false; motionOk = false; stepDet = createStepDetector(); motionMsg = "เซนเซอร์ก้าว: รอ…";
+  compassOn = false; compassAt = 0; heading = createHeading(); compassMsg = "เข็มทิศ: รอ…";
 }
 setInterval(() => { // end a walk 2 s after the last step even between GPS fixes
   if (!state.reporter) return;
